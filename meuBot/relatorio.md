@@ -1,58 +1,40 @@
-# Relatório de Projeto: Equipa de Otimização
+# Relatório de Projeto: Otimização do Bot de Ambulâncias (Etapa 2)
 
-O código foi desenvolvido 100% em cima da base do bot ingênuo de referência. Abaixo está o histórico evolutivo de todas as tentativas, decisões de projeto, estruturas utilizadas, custos e alternativas descartadas.
+## 1. Contexto e Ponto de Partida
+Desenvolvi a solução da Etapa 2 diretamente a partir da arquitetura consolidada na Etapa 1, mantendo as estruturas que já operavam com baixo custo: a tabela hash de remoção por identificador (`tabelaHash`), o heap mínimo de controle de prazos (`heapPrazo`) e a reserva de chamados por turno (`Reservado`). Com a introdução de quarteirões e ruas fechadas (`BLOQUEIOS`), a distância de Manhattan deixou de representar o caminho real e passou a gerar infrações ao tentar atravessar paredes, exigindo a modelagem da cidade como um grafo e o uso de percursos em largura.
 
 ---
 
-### 1ª Tentativa: Tabela Hash de IDs para Remoção
-* **Estrutura:** Tabela hash indexada por ID (`tabelaHash`).
-* **Custo por turno:** $O(1)$ para remoções diretas.
-* **Descrição e Decisão:** Criamos uma tabela hash para auxiliar na remoção de chamados por ID. Inicialmente não houve diferença perceptível de desempenho, mas esta estrutura provou ser essencial para dar suporte às etapas seguintes. É acionada sempre que o servidor avisa que um chamado foi recolhido por outra equipe.
+## 2. Iterações e Decisões de Projeto
 
-### 2ª Tentativa: Introdução da Função de Pontuação (Score)
-* **Estrutura:** Cálculo algorítmico baseado em valor e distâncias.
-* **Custo por turno:** $O(N)$ sobre os chamados ativos ao varrer a lista.
-* **Descrição e Decisão:** Criamos a função `calcularPontos` para substituir a escolha cega por menor distância, priorizando chamados com base em custo-benefício.
-  * *Por que a fórmula funciona:* O valor do chamado (que varia de 5 a até 100+ para graves) fica no numerador, puxando a ambulância para ocorrências valiosas. No denominador, somamos a distância da ambulância até o chamado mais a distância do chamado até o hospital (`distanciaA + distanciaH`), garantindo que a ambulância não atenda um chamado perto dela que a deixe isolada de tudo.
-  * *Problema encontrado:* Como os chamados graves valiam muito, todas as ambulâncias livres do mapa avistavam o mesmo chamado com score gigante e corriam juntas para o mesmo ponto. Apenas uma atendia e as outras perdiam vários turnos, tornando o desempenho pior que o do bot ingênuo.
+### Tentativa 1: Grafo Implícito da Cidade e Multi-Source BFS dos Hospitais (`preparaGrafo`)
+* **Estrutura:** Grafo implícito não-direcionado e não-ponderado representado por um vetor unidimensional `bloqueado []bool` (índice `y*largura + x`), combinado com dois vetores de pré-cálculo preenchidos no tempo de preparo por uma **Busca em Largura Multi-Origem (*Multi-Source BFS*)**: `distHospital []int32` (menor distância real até algum hospital) e `dirHospital []byte` (direção inversa `'N'`, `'S'`, `'L'`, `'O'` para retornar ao hospital mais próximo).
+* **Custo por turno:** $O(V + E)$ executado uma única vez no preparo (`preparaGrafo`), onde $V = \text{largura} \times \text{altura}$ e $E \le 4V$. Durante os turnos, o custo é **$O(1)$** tanto para consultar `DistH` na chegada de cada chamado quanto para mover qualquer ambulância ocupada via `dirHospital`.
+* **Justificativa:** Como cada passo válido entre células adjacentes livres consome exatamente 1 turno, todas as arestas do grafo possuem peso unitário. Por isso, a Busca em Largura garante o caminho mais curto sem a sobrecarga de filas de prioridade (Dijkstra). Iniciar a BFS com todos os hospitais simultaneamente na fila permite mapear a cidade inteira em uma única passagem (~30 ms no cenário de estresse, ocupando apenas ~24 MB de memória).
+* **Problema Encontrado:** Na primeira implementação, utilizei declaração curta (`:=`) em vez de atribuição (`=`) ao ler `largura` e `altura` dentro de `lerInicio()`, criando variáveis locais temporárias e deixando as variáveis globais zeradas. Após corrigir para `=`, as ambulâncias ocupadas passaram a entregar todos os pacientes contornando obstáculos com zero infrações.
+* **Alternativa Descartada:** Calcular a rota até o hospital sob demanda a cada turno para cada ambulância ocupada (descartado por multiplicar o custo da busca pelo número de ambulâncias a cada turno) ou pré-calcular distâncias entre todos os pares de células (inviável em memória por exigir $O(V^2)$).
 
-### 3ª Tentativa: Controlo de Conflitos com vetor de Reservados
-* **Estrutura:** Slice booleano de reservados (`reservados := make([]bool, len(chamados))`).
-* **Custo por turno:** $O(1)$ por verificação.
-* **Descrição e Decisão:** Criamos um mecanismo de reserva dentro de `jogarTurno` para evitar que múltiplas ambulâncias corressem atrás do mesmo chamado. Houve uma melhora, mas ainda muito tímida, mantendo o bot atrás do ingênuo devido ao gargalo global de varredura.
+### Tentativa 2: Grade Intrusiva por Célula (`gradeChamados`) e BFS Local para Ambulâncias Livres
+* **Estrutura:** Vetor `gradeChamados []int32` do tamanho da grade (onde cada célula aponta para a cabeça de uma lista encadeada de chamados naquela coordenada), combinado com uma **BFS Local** (`buscarMelhorChamadoBFS`) disparada a partir de cada ambulância livre. A busca propaga o primeiro movimento válido (`primDir []byte`), reutiliza o vetor `visitado []int32` por contador de geração (`genAtual++`, zerando visitados em $O(1)$) e realiza limpeza preguiçosa (*Lazy Deletion*) de chamados inativos ou expirados nas células visitadas.
+* **Custo por turno:** $O(1)$ para inserir novos chamados na célula e $O(V_{\text{local}} + E_{\text{local}})$ por ambulância livre na busca.
+* **Justificativa:** A antiga tabela hash espacial por quadrantes de $40 \times 40$ avaliava chamados em linha reta sem enxergar muros entre a ambulância e o paciente. A BFS local garante que a distância avaliada na pontuação seja o trajeto real contornando bloqueios e já devolve o primeiro passo exato sem risco de infração.
+* **Problema Encontrado:** Na primeira versão da BFS local, a condição de parada dependia apenas do teto teórico máximo de pontuação (`100000/(d+1) <= melhorScore`) com limite de profundidade `d >= 1000`. Quando uma ambulância encontrava apenas chamados comuns de baixo valor nas proximidades, ela continuava expandindo centenas de milhares de células à procura de um chamado grave distante, gerando **151 estouros de tempo** no cenário de estresse (`p99` de ~398 ms).
+* **Alternativa Descartada:** Hash espacial por quadrantes com distância de Manhattan (usada na Etapa 1), descartada por subestimar distâncias reais e causar infrações contra os bloqueios.
 
-### 4ª Tentativa: Ajuste de Pesos na Fórmula de Pontuação
-* **Estrutura:** Ajuste de ponderação matemática na função de score.
-* **Custo por turno:** $O(N)$.
-* **Descrição e Decisão:** Tentamos colocar um peso maior na distância da ambulância até o chamado (por ser um objetivo de risco que o adversário pode roubar) em comparação com a distância até o hospital (onde o paciente já está garantido). Houve uma melhora quase insignificante, continuando atrasada em relação ao ingênuo.
+### Tentativa 3: Poda por Horizonte de Distância na BFS Local (`distPrimeiro + 50`)
+* **Estrutura:** Controle de horizonte na `buscarMelhorChamadoBFS` por meio da variável `distPrimeiro`, que registra a distância real do primeiro chamado válido encontrado pela ambulância, limitando a expansão subsequente a no máximo 50 passos adicionais (`d > distPrimeiro + 50`) e aplicando teto máximo de alcance (`d >= 450`) quando nenhum chamado é encontrado.
+* **Custo por turno:** $O(1)$ amortizado na prática em regiões densas, pois a busca interrompe rapidamente assim que encontra candidatos próximos.
+* **Justificativa:** Quando há concentração de chamados em uma região, a BFS encontra pacientes logo nos primeiros raios ($d$ pequeno), ativando o corte `distPrimeiro + 50` e a poda matemática `100000/(d+1) <= melhorScore` sem percorrer o restante do mapa. Além disso, não compensa deslocar uma ambulância centenas de turnos atrás de um chamado distante quando novos chamados surgem continuamente perto dela.
+* **Resultado:** Zerou completamente as infrações (0) e os estouros de tempo (0), vencendo 19 das 20 partidas contra o bot de referência `etapa2` (garantindo os 8/8 pontos de pontuação). Contudo, no cenário de estresse, o tempo `p99` ainda ficava acima de $4\times$ o do bot de referência.
 
-### 5ª e 6ª Tentativas: Filtro de Viabilidade e Correção de Lógica
-* **Estrutura:** Filtro condicional de prazo na função de pontuação.
-* **Custo por turno:** $O(N)$.
-* **Descrição e Decisão:**
-  * Na 5ª tentativa, criamos um filtro para evitar viagens desperdiçadas: se `turno_atual + distanciaA < chamado.Prazo`, a pontuação deveria ser zero (ambulância não chega a tempo). No entanto, ocorreu uma piora enorme.
-  * Na 6ª tentativa, descobrimos o erro: a condição estava invertida (`<` em vez de `>`, sendo o correto `turno_atual + distanciaA > chamado.Prazo`), somada a um erro de nomenclatura de variável. Com o ajuste corrigido, o bot finalmente superou o desempenho do bot ingênuo nos casos pequeno e médio, mas ainda travava no caso de estresse.
-
-### 7ª Tentativa: Tentativa de Ordenação com QuickSort e Busca Binária
-* **Estrutura:** Ordenação rápida de slice e Busca Binária unidimensional.
-* **Custo por turno:** $O(N \log N)$ para ordenar + $O(\log N)$ para busca.
-* **Descrição e Decisão:** Tentamos ordenar o slice global de chamados usando QuickSort e aplicar busca binária pelo eixo X para que a ambulância só olhasse a faixa próxima.
-  * *Alternativa descartada:* Um slice é unidimensional. Ordenar pelo eixo X permitia achar a faixa horizontal (ex: $X=500$ a $600$), mas essa faixa cortava o mapa inteiro verticalmente no eixo Y, obrigando a testar milhares de chamados espalhados na vertical. A alternativa foi descartada por ineficiência geométrica.
-
-### 8ª Tentativa: Implementação da Hash Espacial
-* **Estrutura:** Tabela Hash Espacial (`tabelaHashP`) dividindo o mapa em células de $50 \times 50$ (quarteirões) com listas encadeadas.
-* **Custo por turno:** $O(1)$ amortizado por ambulância (consultando apenas 30 a 100 chamados na vizinhança direta).
-* **Descrição e Decisão:** Substituiu a busca binária por uma hash espacial. Enquanto a busca binária forçava testar cerca de 20.000 chamados, a hash espacial restringe a visão da ambulância ao seu quarteirão. Houve um salto expressivo de desempenho, mas o modo estresse ainda sofria com timeout devido à remoção de expirados que varria a lista inteira linearmente.
-
-### 9ª Tentativa: Árvore AVL para Gestão de Prazos
-* **Estrutura:** Árvore AVL ordenada primariamente pelo Prazo (com desempate secundário por ID).
-* **Custo por turno:** $O(\log N)$ para remoções na AVL.
-* **Descrição e Decisão:** Implementamos uma árvore AVL para gerir e expurgar os chamados expirados de forma logarítmica. Contudo, no cenário de estresse extremo com centenas de milhares de nós, a árvore ainda apresentava gargalos de rebalanceamento.
-  * *Alternativa descartada:* Varredura linear global em *slice* ($O(N)$), porque causava gargalos insustentáveis e estouro de tempo limite (*Time Limit Exceeded*) em cenários de estresse.
-
-### 10ª Tentativa: Introdução de Atributos Auxiliares e Otimizações Finais
-* **Estrutura:** Campos adicionais na struct (`Ativo`, `DistH`, `Reservado`), Hash Espacial expandida ($TAM = 100003$), busca tática em duas passadas ($3 \times 3$ expandindo para $5 \times 5$) e *Lazy Deletion*.
-* **Custo por turno:** $O(1)$ amortizado para busca e remoção orgânica.
-* **Descrição e Decisão:**
-  * Acréscimo de `Ativo`, `DistH` (pré-cálculo da distância ao hospital feito uma única vez na chegada do chamado) e `Reservado` (substituindo buscas custosas por marcação direta de turno).
-  * Uso de *Lazy Deletion* (remoção orgânica na lista da hash espacial quando a ambulância encontra um nó inativo) e busca em duas passadas para priorizar a urgência imediata.
+### Tentativa 4: Arena Pré-Alocada (`pool`) e Substituição de Ponteiros por Índices `int32`
+* **Estrutura:** Slice global pré-alocado `pool = make([]Chamado, 0, 1<<21)` (capacidade para ~2,09 milhões de registros contíguos), substituindo todos os ponteiros (`*Chamado` e `*no`) por índices inteiros `int32` (usando `-1` como nulo) na `gradeChamados`, nas listas encadeadas intrusivas (`Chamado.prox` e `Chamado.proxHash`), na `tabelaHash` e no Min-Heap (`heapPrazo.v`).
+* **Custo por turno:**
+  * Inserção no `pool` e na `gradeChamados`: $O(1)$ sem alocações dinâmicas na *heap*.
+  * Remoção por ID na `tabelaHash`: $O(1)$ no caso médio com encadeamento intrusivo.
+  * Descarte de expirados no `heapPrazo`: $O(\log N)$ apenas para cada chamado efetivamente vencido no turno.
+  * Memória total: ~151 MB no `pool` + ~96 MB nos vetores auxiliares do grafo (~248 MB no máximo, bem abaixo do limite de 512 MB).
+* **Justificativa:** No cenário de estresse, a criação de cerca de 1 milhão de structs e nós alocados individualmente com ponteiros sobrecarregava o *Garbage Collector* (GC) do Go, gerando pausas periódicas que elevavam o percentil `p99`. Ao concentrar os dados em um único slice pré-alocado sem ponteiros internos, o GC deixa de varrer milhões de objetos durante a partida.
+* **Alternativa Descartada:** Alocação dinâmica tradicional com ponteiros (`&Chamado{}` e `&no{}`), descartada pelo impacto das pausas de coleta de lixo na latência `p99` sob carga extrema.
+* **Resultado:** Eliminou os picos de latência do coletor de lixo, reduzindo o `p99` no cenário de estresse para dentro do limite de $4\times$ em relação ao bot de referência e mantendo a vantagem na pontuação.
+---

@@ -14,10 +14,14 @@ type Chamado struct {
 	X, Y      int
 	Valor     int
 	Prazo     int
-	Ativo     bool //para saber se recolhido ou expirado
-	DistH     int  // distância ao hospital mais próximo
-	Reservado int  // último turno em que alguma ambulância o escolheu
+	Ativo     bool  //para saber se recolhido ou expirado
+	DistH     int   // distância ao hospital mais próximo
+	Reservado int   // último turno em que alguma ambulância o escolheu
+	prox      int32 // próximo chamado da mesma célula (índice no pool, -1 = fim)
+	proxHash  int32 // próximo chamado do mesmo balde da hash por ID (índice no pool,
 }
+
+var pool = make([]Chamado, 0, 1<<21)
 
 type Ambulancia struct {
 	ID    int
@@ -35,206 +39,52 @@ type Hospital struct {
 const TAM_HASH = 100003
 
 type tabelaHash struct {
-	posicoes [TAM_HASH]*no
-}
-
-type no struct {
-	chamado *Chamado
-	proximo *no
-}
-
-//---------------------------------------
-// estrutura tabela hash
-//usado para slice de chamados para proximidade
-
-// ----------------------------------------
-const TAM_HASHP = 100003
-const TAM_CELULA = 50
-
-type tabelaHashP struct {
-	posicoes [TAM_HASHP]*noP
-}
-
-type noP struct {
-	chamado *Chamado
-	proximo *noP
+	posicoes [TAM_HASH]int32
 }
 
 // ----------------------------------------------
-// Arvore avl para remoção do expirados
-
+// Heap mínimo por prazo
+// usado para descartar os chamados expirados
+// o chamado de menor prazo fica sempre na posição 0
 // -----------------------------------------------
-type noAvl struct {
-	chamado *Chamado
-	Alt     int
-	esq     *noAvl
-	dir     *noAvl
+type heapPrazoT struct {
+	v []int32 // índices no pool
 }
 
-func altura(a *noAvl) int {
-	if a == nil {
-		return -1
-	}
-	return a.Alt
-}
-func maior(x, y int) int {
-	if x > y {
-		return x
-	}
-	return y
-}
-func atualizaAltura(a *noAvl) {
-	a.Alt = 1 + maior(altura(a.esq), altura(a.dir))
-}
-func insere(no *noAvl, chamado *Chamado) *noAvl {
-	if no == nil {
-		return &noAvl{
-			chamado: chamado,
-			Alt:     0,
+var heapPrazo = heapPrazoT{v: make([]int32, 0, 1<<20)}
+
+func (h *heapPrazoT) insere(c int32) {
+	h.v = append(h.v, c)
+	i := len(h.v) - 1
+	for i > 0 {
+		pai := (i - 1) / 2
+		if pool[h.v[pai]].Prazo <= pool[h.v[i]].Prazo {
+			break
 		}
+		h.v[pai], h.v[i] = h.v[i], h.v[pai]
+		i = pai
 	}
-	if chamado.Prazo < no.chamado.Prazo {
-		no.esq = insere(no.esq, chamado)
-	} else if chamado.Prazo > no.chamado.Prazo {
-		no.dir = insere(no.dir, chamado)
-	} else {
-		if chamado.ID < no.chamado.ID {
-			no.esq = insere(no.esq, chamado)
-		} else if chamado.ID > no.chamado.ID {
-			no.dir = insere(no.dir, chamado)
+}
+
+func (h *heapPrazoT) retiraTopo() {
+	ultimo := len(h.v) - 1
+	h.v[0] = h.v[ultimo]
+	h.v = h.v[:ultimo]
+	i := 0
+	for {
+		esq, dir, menor := 2*i+1, 2*i+2, i
+		if esq < ultimo && pool[h.v[esq]].Prazo < pool[h.v[menor]].Prazo {
+			menor = esq
 		}
-	}
-	atualizaAltura(no)
-	return rebalanceia(no)
-}
-func Remove(no *noAvl, chamado *Chamado) *noAvl {
-	if no == nil {
-		return nil
-	}
-
-	if chamado.Prazo < no.chamado.Prazo {
-		no.esq = Remove(no.esq, chamado)
-	} else if chamado.Prazo > no.chamado.Prazo {
-		no.dir = Remove(no.dir, chamado)
-	} else {
-		if chamado.ID < no.chamado.ID {
-			no.esq = Remove(no.esq, chamado)
-		} else if chamado.ID > no.chamado.ID {
-			no.dir = Remove(no.dir, chamado)
-		} else {
-			if no.esq == nil {
-				return no.dir
-			}
-			if no.dir == nil {
-				return no.esq
-			}
-			antecessor := no.esq
-			for antecessor.dir != nil {
-				antecessor = antecessor.dir
-			}
-			no.chamado = antecessor.chamado
-			no.esq = Remove(no.esq, antecessor.chamado)
+		if dir < ultimo && pool[h.v[dir]].Prazo < pool[h.v[menor]].Prazo {
+			menor = dir
 		}
-	}
-
-	atualizaAltura(no)
-	return rebalanceia(no)
-}
-func RotacaoDireita(a *noAvl) *noAvl {
-	b := a.esq
-	a.esq = b.dir
-	b.dir = a
-
-	atualizaAltura(a)
-	atualizaAltura(b)
-	return b
-}
-func RotacaoEsquerda(a *noAvl) *noAvl {
-	b := a.dir
-	a.dir = b.esq
-	b.esq = a
-
-	atualizaAltura(a)
-	atualizaAltura(b)
-	return b
-}
-func fator(a *noAvl) int {
-	if a == nil {
-		return 0
-	}
-	return altura(a.esq) - altura(a.dir)
-}
-func rebalanceia(a *noAvl) *noAvl {
-	fb := fator(a)
-
-	if fb > 1 {
-		if fator(a.esq) < 0 {
-			a.esq = RotacaoEsquerda(a.esq)
+		if menor == i {
+			break
 		}
-		return RotacaoDireita(a)
+		h.v[i], h.v[menor] = h.v[menor], h.v[i]
+		i = menor
 	}
-
-	if fb < -1 {
-		if fator(a.dir) > 0 {
-			a.dir = RotacaoDireita(a.dir)
-		}
-		return RotacaoEsquerda(a)
-	}
-
-	return a
-}
-func Minimo(no *noAvl) *noAvl {
-	if no == nil {
-		return nil
-	}
-	atual := no
-	for atual.esq != nil {
-		atual = atual.esq
-	}
-	return atual
-}
-
-// ------------------------------------------------
-func (thP *tabelaHashP) hashP(chave int) int {
-	a := chave % TAM_HASHP
-	if a < 0 {
-		a += TAM_HASHP
-	}
-	return a
-}
-func (thP *tabelaHashP) adiciona(chamado *Chamado) {
-	chave := thP.chaveTrecho(chamado.X, chamado.Y)
-	n := thP.hashP(chave)
-	novo := &noP{
-		chamado: chamado,
-		proximo: thP.posicoes[n],
-	}
-	thP.posicoes[n] = novo
-}
-func (thP *tabelaHashP) chaveTrecho(x, y int) int {
-	col := x / TAM_CELULA
-	lin := y / TAM_CELULA
-
-	return (col * 1000) + lin
-}
-func (thP *tabelaHashP) remove(id, x, y int) bool {
-	chave := thP.chaveTrecho(x, y)
-	n := thP.hashP(chave)
-	atual := thP.posicoes[n]
-	var anterior *noP = nil
-	for atual != nil {
-		if atual.chamado.ID == id {
-			if anterior == nil {
-				thP.posicoes[n] = atual.proximo
-			} else {
-				anterior.proximo = atual.proximo
-			}
-			return true
-		}
-		anterior = atual
-		atual = atual.proximo
-	}
-	return false
 }
 
 func (th *tabelaHash) hash(id int) int {
@@ -244,42 +94,34 @@ func (th *tabelaHash) hash(id int) int {
 	}
 	return a
 }
-func (th *tabelaHash) busca(id int) (*Chamado, bool) {
-	n := th.hash(id)
-	atual := th.posicoes[n]
-	for atual != nil {
-		if atual.chamado.ID == id {
-			return atual.chamado, true
+func (th *tabelaHash) busca(id int) (int32, bool) {
+	for i := th.posicoes[th.hash(id)]; i != -1; i = pool[i].proxHash {
+		if pool[i].ID == id {
+			return i, true
 		}
-		atual = atual.proximo
 	}
-	return nil, false
+	return -1, false
 }
-func (th *tabelaHash) adiciona(chamado *Chamado) {
-	n := th.hash(chamado.ID)
-	novo := &no{
-		chamado: chamado,
-		proximo: th.posicoes[n],
-	}
-	th.posicoes[n] = novo
+func (th *tabelaHash) adiciona(i int32) {
+	n := th.hash(pool[i].ID)
+	pool[i].proxHash = th.posicoes[n]
+	th.posicoes[n] = i
 }
 
 // retorna true se removeu e falso caso nao encotrado
 func (th *tabelaHash) removePorID(id int) bool {
 	n := th.hash(id)
-	atual := th.posicoes[n]
-	var anterior *no = nil
-	for atual != nil {
-		if atual.chamado.ID == id {
-			if anterior == nil {
-				th.posicoes[n] = atual.proximo
+	var anterior int32 = -1
+	for i := th.posicoes[n]; i != -1; i = pool[i].proxHash {
+		if pool[i].ID == id {
+			if anterior == -1 {
+				th.posicoes[n] = pool[i].proxHash
 			} else {
-				anterior.proximo = atual.proximo
+				pool[anterior].proxHash = pool[i].proxHash
 			}
 			return true
 		}
-		anterior = atual
-		atual = atual.proximo
+		anterior = i
 	}
 	return false
 }
@@ -289,9 +131,19 @@ var (
 	escritor *bufio.Writer
 
 	hospitais []Hospital
-	raizAvl   *noAvl
-	tabela    tabelaHash  //tabela hash
-	trecho    tabelaHashP // para achar proximidade, como um quarteirao
+	tabela    tabelaHash //tabela hash
+
+	largura       int
+	altura        int
+	bloqueado     []bool  // true caso celula bloqueada
+	distHospital  []int32 // menor distância real (em turnos) até algum hospital
+	dirHospital   []byte  // direção ('N', 'S', 'L', 'O', 'P') para ir ao hospital mais próximo
+	filaBFS       []int32 // fila circular reutilizável para as buscas em largura
+	gradeChamados []int32 // cabeça da lista de chamados por célula (y*largura + x)
+	visitado      []int32 // controle de visitados por geração (reseta em O(1))
+	distLocal     []int32 // distância real da ambulância atual até cada célula
+	primDir       []byte  // primeiro passo ('N', 'S', 'L', 'O') para alcançar cada célula
+	genAtual      int32   // contador incremental de buscas
 )
 
 func lerCampos() []string {
@@ -335,7 +187,24 @@ func direcao(x, y, alvoX, alvoY int) string {
 }
 
 func lerInicio() {
-	lerCampos()
+	inicio := lerCampos()
+	largura = inteiro(inicio[1])
+	altura = inteiro(inicio[2])
+	total := largura * altura
+	bloqueado = make([]bool, total)
+	distHospital = make([]int32, total)
+	dirHospital = make([]byte, total)
+	filaBFS = make([]int32, total)
+	gradeChamados = make([]int32, total)
+	for i := range gradeChamados {
+		gradeChamados[i] = -1
+	}
+	for i := range tabela.posicoes {
+		tabela.posicoes[i] = -1
+	}
+	visitado = make([]int32, total)
+	distLocal = make([]int32, total)
+	primDir = make([]byte, total)
 	h := inteiro(lerCampos()[1])
 	for i := 0; i < h; i++ {
 		c := lerCampos()
@@ -347,48 +216,128 @@ func lerInicio() {
 	}
 	b := inteiro(lerCampos()[1])
 	for i := 0; i < b; i++ {
-		lerCampos()
+		c := lerCampos()
+		x1, y1 := inteiro(c[0]), inteiro(c[1])
+		x2, y2 := inteiro(c[2]), inteiro(c[3])
+		if x1 > x2 {
+			x1, x2 = x2, x1
+		}
+		if y1 > y2 {
+			y1, y2 = y2, y1
+		}
+		for y := y1; y <= y2; y++ {
+			linhaOffset := y * largura
+			for x := x1; x <= x2; x++ {
+				bloqueado[linhaOffset+x] = true
+			}
+		}
 	}
 	lerCampos()
 }
+func preparaGrafo() {
+	total := largura * altura
+	for i := 0; i < total; i++ {
+		distHospital[i] = -1
+		dirHospital[i] = 'P'
+	}
+
+	ini, fim := 0, 0
+
+	//Insere Tods os hospitais na fila simultaneamente com distancia 0
+	for _, h := range hospitais {
+		idx := h.Y*largura + h.X
+		if distHospital[idx] == -1 {
+			distHospital[idx] = 0
+			dirHospital[idx] = 'P'
+			filaBFS[fim] = int32(idx)
+			fim++
+		}
+	}
+	//Expande o percurso em largura por todo o grafo
+	for ini < fim {
+		u := int(filaBFS[ini])
+		ini++
+
+		ux := u % largura
+		uy := u / largura
+		novaDist := distHospital[u] + 1
+
+		if uy > 0 {
+			v := u - largura
+			if !bloqueado[v] && distHospital[v] == -1 {
+				distHospital[v] = novaDist
+				dirHospital[v] = 'S'
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+
+		if uy+1 < altura {
+			v := u + largura
+			if !bloqueado[v] && distHospital[v] == -1 {
+				distHospital[v] = novaDist
+				dirHospital[v] = 'N'
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+
+		if ux > 0 {
+			v := u - 1
+			if !bloqueado[v] && distHospital[v] == -1 {
+				distHospital[v] = novaDist
+				dirHospital[v] = 'L'
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+		if ux+1 < largura {
+			v := u + 1
+			if !bloqueado[v] && distHospital[v] == -1 {
+				distHospital[v] = novaDist
+				dirHospital[v] = 'O'
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+	}
+}
 
 func removerPorID(id int) {
-	if c, encontrado := tabela.busca(id); encontrado {
-		c.Ativo = false
-		raizAvl = Remove(raizAvl, c)
+	if i, encontrado := tabela.busca(id); encontrado {
+		pool[i].Ativo = false
 		tabela.removePorID(id)
 	}
 }
 
 func removerExpirados(turno int) {
-	for {
-		menor := Minimo(raizAvl)
-		if menor == nil {
-			break
+	for len(heapPrazo.v) > 0 {
+		topo := &pool[heapPrazo.v[0]]
+		if topo.Prazo >= turno {
+			break // o menor prazo ainda vale: os outros também
 		}
-		if menor.chamado.Prazo >= turno {
-			break
-		}
-		idExpirado := menor.chamado.ID
-		menor.chamado.Ativo = false
-		raizAvl = Remove(raizAvl, menor.chamado)
-		tabela.removePorID(idExpirado)
+		topo.Ativo = false
+		id := topo.ID
+		heapPrazo.retiraTopo()
+		tabela.removePorID(id) // false se já tinha sido recolhido: sem problema
 	}
 }
-func calcularPontos(ambulancia Ambulancia, chamado *Chamado, turno int) int {
-	distanciaA := distancia(ambulancia.X, ambulancia.Y, chamado.X, chamado.Y)
-	if turno+distanciaA > chamado.Prazo {
+func pesoValor(valor int) int {
+	v := valor * 1000
+	if valor >= 60 {
+		v *= 2
+	}
+	return v
+}
+func calcularPontosDist(distA int, chamado *Chamado, turno int) int {
+	if turno+distA > chamado.Prazo {
 		return 0
 	}
-	distanciaA = distanciaA * 2
-
-	//feito para evitar q as divisoes deem zero
 	valor := chamado.Valor * 1000
 	if chamado.Valor >= 60 {
 		valor *= 2
 	}
-	// +1 adicionado paara evitar divisao por zero
-	return valor / (distanciaA + chamado.DistH + 1)
+	return valor / (distA*2 + chamado.DistH + 1)
 }
 
 // calculada uma única vez, quando o chamado chega
@@ -402,87 +351,225 @@ func distanciaHospital(x, y int) int {
 	return melhor
 }
 
-func jogarTurno(turno int, ambulancias []Ambulancia) {
-	// evita 2 ambulancias no mesmo chamado: o escolhido recebe Reservado = turno
-	for _, a := range ambulancias {
-		mov := "P"
-		if a.Livre {
-			var melhor *Chamado
-			melhorScore := 0
+func buscarMelhorChamadoBFS(a Ambulancia, turno int) (int32, byte) {
+	genAtual++
+	origem := a.Y*largura + a.X
 
-			colA := a.X / TAM_CELULA
-			linA := a.Y / TAM_CELULA
-			// primeiro ve os 3x3 em volta da ambulancia
-			// se nao achar nenhum chamado, amplia para a visao externa para 5x5.
-			for passe := 0; passe < 2 && melhor == nil; passe++ {
-				for dx := -2; dx <= 2; dx++ {
-					for dy := -2; dy <= 2; dy++ {
-						interno := abs(dx) <= 1 && abs(dy) <= 1
-						if interno != (passe == 0) {
-							continue
-						}
-						colBusca := colA + dx
-						linBusca := linA + dy
-						// impede buscar em coordenadas negativas
-						if colBusca < 0 || linBusca < 0 || colBusca >= 1000 || linBusca >= 1000 {
-							continue
-						}
-						chave := (colBusca * 1000) + linBusca
-						n := trecho.hashP(chave)
+	visitado[origem] = genAtual
+	distLocal[origem] = 0
+	primDir[origem] = 'P'
 
-						var anterior *noP = nil
-						atual := trecho.posicoes[n]
-						for atual != nil {
-							c := atual.chamado
-							// Ativo false = recolhido ou expirado: apaga do trecho
-							if c.Ativo {
-								if c.Reservado != turno && c.X/TAM_CELULA == colBusca && c.Y/TAM_CELULA == linBusca {
-									pontos := calcularPontos(a, c, turno)
-									if pontos > melhorScore {
-										melhorScore = pontos
-										melhor = c
-									}
-								}
-								anterior = atual
-								atual = atual.proximo
-							} else {
-								if anterior == nil {
-									trecho.posicoes[n] = atual.proximo
-								} else {
-									anterior.proximo = atual.proximo
-								}
-								atual = atual.proximo
-							}
+	var melhor int32 = -1
+	melhorScore := 0
+	var melhorDir byte = 'P'
+	distPrimeiro := -1
+
+	var ant int32 = -1
+	c := gradeChamados[origem]
+	for c != -1 {
+		ch := &pool[c]
+		if !ch.Ativo || ch.Prazo < turno {
+			ch.Ativo = false
+			if ant == -1 {
+				gradeChamados[origem] = ch.prox
+			} else {
+				pool[ant].prox = ch.prox
+			}
+			c = ch.prox
+			continue
+		}
+		if ch.Reservado != turno {
+			pontos := calcularPontosDist(0, ch, turno)
+			if pontos > melhorScore {
+				melhorScore = pontos
+				melhor = c
+				melhorDir = 'P'
+				if distPrimeiro == -1 {
+					distPrimeiro = 0
+				}
+			}
+		}
+		ant = c
+		c = ch.prox
+	}
+
+	ini, fim := 0, 0
+
+	if a.Y > 0 {
+		v := origem - largura
+		if !bloqueado[v] {
+			visitado[v] = genAtual
+			distLocal[v] = 1
+			primDir[v] = 'N'
+			filaBFS[fim] = int32(v)
+			fim++
+		}
+	}
+	if a.Y+1 < altura {
+		v := origem + largura
+		if !bloqueado[v] {
+			visitado[v] = genAtual
+			distLocal[v] = 1
+			primDir[v] = 'S'
+			filaBFS[fim] = int32(v)
+			fim++
+		}
+	}
+	if a.X > 0 {
+		v := origem - 1
+		if !bloqueado[v] {
+			visitado[v] = genAtual
+			distLocal[v] = 1
+			primDir[v] = 'O'
+			filaBFS[fim] = int32(v)
+			fim++
+		}
+	}
+	if a.X+1 < largura {
+		v := origem + 1
+		if !bloqueado[v] {
+			visitado[v] = genAtual
+			distLocal[v] = 1
+			primDir[v] = 'L'
+			filaBFS[fim] = int32(v)
+			fim++
+		}
+	}
+
+	for ini < fim {
+		u := int(filaBFS[ini])
+		ini++
+		d := int(distLocal[u])
+
+		if melhor != -1 {
+			if d > distPrimeiro+50 {
+				break
+			}
+			if 100000/(d+1) <= melhorScore {
+				break
+			}
+		} else if d >= 450 {
+			break
+		}
+
+		if gradeChamados[u] != -1 {
+			var ant int32 = -1
+			c := gradeChamados[u]
+			for c != -1 {
+				ch := &pool[c]
+				if !ch.Ativo || ch.Prazo < turno {
+					ch.Ativo = false
+					if ant == -1 {
+						gradeChamados[u] = ch.prox
+					} else {
+						pool[ant].prox = ch.prox
+					}
+					c = ch.prox
+					continue
+				}
+				if ch.Reservado != turno {
+					pontos := calcularPontosDist(d, ch, turno)
+					if pontos > melhorScore {
+						melhorScore = pontos
+						melhor = c
+						melhorDir = primDir[u]
+						if distPrimeiro == -1 {
+							distPrimeiro = d
 						}
 					}
 				}
+				ant = c
+				c = ch.prox
 			}
+		}
 
-			if melhor != nil {
-				melhor.Reservado = turno
-				mov = direcao(a.X, a.Y, melhor.X, melhor.Y)
+		ux := u % largura
+		uy := u / largura
+		dirAtual := primDir[u]
+		novaDist := int32(d + 1)
+
+		if uy > 0 {
+			v := u - largura
+			if !bloqueado[v] && visitado[v] != genAtual {
+				visitado[v] = genAtual
+				distLocal[v] = novaDist
+				primDir[v] = dirAtual
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+		if uy+1 < altura {
+			v := u + largura
+			if !bloqueado[v] && visitado[v] != genAtual {
+				visitado[v] = genAtual
+				distLocal[v] = novaDist
+				primDir[v] = dirAtual
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+		if ux > 0 {
+			v := u - 1
+			if !bloqueado[v] && visitado[v] != genAtual {
+				visitado[v] = genAtual
+				distLocal[v] = novaDist
+				primDir[v] = dirAtual
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+		if ux+1 < largura {
+			v := u + 1
+			if !bloqueado[v] && visitado[v] != genAtual {
+				visitado[v] = genAtual
+				distLocal[v] = novaDist
+				primDir[v] = dirAtual
+				filaBFS[fim] = int32(v)
+				fim++
+			}
+		}
+	}
+
+	return melhor, melhorDir
+}
+func jogarTurno(turno int, ambulancias []Ambulancia) {
+	for _, a := range ambulancias {
+		mov := "P"
+		if a.Livre {
+			melhor, dir := buscarMelhorChamadoBFS(a, turno)
+			if melhor != -1 {
+				pool[melhor].Reservado = turno
+				mov = direcaoTexto(dir)
 			}
 		} else {
-			melhor := 0
-			for i, h := range hospitais {
-				if distancia(a.X, a.Y, h.X, h.Y) < distancia(a.X, a.Y, hospitais[melhor].X, hospitais[melhor].Y) {
-					melhor = i
-				}
-			}
-			mov = direcao(a.X, a.Y, hospitais[melhor].X, hospitais[melhor].Y)
+			mov = direcaoTexto(dirHospital[a.Y*largura+a.X])
 		}
 		fmt.Fprintln(escritor, a.ID, mov)
 	}
 	fmt.Fprintln(escritor, "FIM")
 	escritor.Flush()
 }
-
+func direcaoTexto(d byte) string {
+	switch d {
+	case 'N':
+		return "N"
+	case 'S':
+		return "S"
+	case 'L':
+		return "L"
+	case 'O':
+		return "O"
+	default:
+		return "P"
+	}
+}
 func main() {
 	leitor = bufio.NewScanner(os.Stdin)
 	leitor.Buffer(make([]byte, 1<<16), 1<<20)
 	escritor = bufio.NewWriter(os.Stdout)
 
 	lerInicio()
+	preparaGrafo()
 	fmt.Fprintln(escritor, "PRONTO")
 	escritor.Flush()
 
@@ -497,18 +584,25 @@ func main() {
 		n := inteiro(lerCampos()[1])
 		for i := 0; i < n; i++ {
 			c := lerCampos()
-			novo := &Chamado{
-				ID:    inteiro(c[0]),
-				X:     inteiro(c[1]),
-				Y:     inteiro(c[2]),
-				Valor: inteiro(c[3]),
-				Prazo: inteiro(c[4]),
-				Ativo: true,
-			}
-			novo.DistH = distanciaHospital(novo.X, novo.Y)
-			tabela.adiciona(novo) // Adiciona na Hash
-			trecho.adiciona(novo)
-			raizAvl = insere(raizAvl, novo)
+			pool = append(pool, Chamado{
+				ID:       inteiro(c[0]),
+				X:        inteiro(c[1]),
+				Y:        inteiro(c[2]),
+				Valor:    inteiro(c[3]),
+				Prazo:    inteiro(c[4]),
+				Ativo:    true,
+				prox:     -1,
+				proxHash: -1,
+			})
+			i := int32(len(pool) - 1)
+			novo := &pool[i]
+			idx := novo.Y*largura + novo.X
+			novo.DistH = int(distHospital[idx])
+			novo.prox = gradeChamados[idx]
+			gradeChamados[idx] = i
+
+			tabela.adiciona(i)
+			heapPrazo.insere(i)
 		}
 
 		// RECOLHIDOS r
@@ -531,7 +625,7 @@ func main() {
 		for i := 0; i < e; i++ {
 			lerCampos()
 		}
-		lerCampos() // FIM
+		lerCampos()
 
 		jogarTurno(turno, ambulancias)
 	}
